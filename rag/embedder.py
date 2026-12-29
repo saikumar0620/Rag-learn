@@ -8,19 +8,19 @@ GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 class GeminiEmbedder:
     """Converts text chunks and user queries into vector embeddings using Google Gemini."""
 
-    def __init__(self, api_key=None, model=None, batch_size=20, max_retries=5):
+    def __init__(self, api_key=None, model=None, batch_size=10, max_retries=8):
         self.api_key = config.get_gemini_api_key(api_key)
         self.model = model or config.GEMINI_EMBEDDING_MODEL
         self.batch_size = batch_size
         self.max_retries = max_retries
 
     def _get_retry_delay(self, response) -> float:
-        # Check if Gemini told us how many seconds to wait (e.g. "retryDelay": "49s")
+        # Check if Gemini told us how many seconds to wait (e.g. "retryDelay": "18s")
         try:
             for detail in response.json().get("error", {}).get("details", []):
                 delay = detail.get("retryDelay", "")
                 if isinstance(delay, str) and delay.endswith("s"):
-                    return float(delay[:-1]) + 1.0
+                    return max(float(delay[:-1]) + 2.0, 20.0)
         except Exception:
             pass
         return 30.0
@@ -33,6 +33,10 @@ class GeminiEmbedder:
         url = f"{GEMINI_API_BASE}/models/{self.model}:batchEmbedContents"
 
         for i in range(0, len(texts), self.batch_size):
+            if i > 0:
+                # Pace requests slightly to avoid bursting the 30k tokens/min Free Tier limit
+                time.sleep(1.5)
+
             batch = texts[i : i + self.batch_size]
             payload = {
                 "requests": [
