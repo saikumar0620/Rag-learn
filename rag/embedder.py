@@ -14,16 +14,22 @@ class GeminiEmbedder:
         self.batch_size = batch_size
         self.max_retries = max_retries
 
-    def _get_retry_delay(self, response) -> float:
-        # Check if Gemini told us how many seconds to wait (e.g. "retryDelay": "18s")
+    def _get_retry_delay(self, response, attempt: int) -> float:
+        # Check if Gemini told us how many seconds to wait (e.g. "retryDelay": "5s")
+        delay_seconds = 10.0
         try:
             for detail in response.json().get("error", {}).get("details", []):
                 delay = detail.get("retryDelay", "")
                 if isinstance(delay, str) and delay.endswith("s"):
-                    return max(float(delay[:-1]) + 2.0, 20.0)
+                    delay_seconds = float(delay[:-1]) + 2.0
+                    break
         except Exception:
             pass
-        return 30.0
+
+        # If a short retry wasn't enough, wait a full 62s for the 1-minute quota window to reset
+        if attempt >= 1:
+            return max(delay_seconds, 62.0)
+        return max(delay_seconds, 10.0)
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -56,7 +62,7 @@ class GeminiEmbedder:
                     timeout=60,
                 )
                 if response.status_code == 429 and attempt < self.max_retries:
-                    wait_seconds = self._get_retry_delay(response)
+                    wait_seconds = self._get_retry_delay(response, attempt)
                     time.sleep(wait_seconds)
                     continue
                 if not response.ok:
