@@ -1,3 +1,4 @@
+import time
 import requests
 from rag import config
 
@@ -7,10 +8,22 @@ GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 class GeminiEmbedder:
     """Converts text chunks and user queries into vector embeddings using Google Gemini."""
 
-    def __init__(self, api_key=None, model=None, batch_size=50):
+    def __init__(self, api_key=None, model=None, batch_size=20, max_retries=5):
         self.api_key = config.get_gemini_api_key(api_key)
         self.model = model or config.GEMINI_EMBEDDING_MODEL
         self.batch_size = batch_size
+        self.max_retries = max_retries
+
+    def _get_retry_delay(self, response) -> float:
+        # Check if Gemini told us how many seconds to wait (e.g. "retryDelay": "49s")
+        try:
+            for detail in response.json().get("error", {}).get("details", []):
+                delay = detail.get("retryDelay", "")
+                if isinstance(delay, str) and delay.endswith("s"):
+                    return float(delay[:-1]) + 1.0
+        except Exception:
+            pass
+        return 30.0
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -30,18 +43,27 @@ class GeminiEmbedder:
                     for text in batch
                 ]
             }
-            response = requests.post(
-                url,
-                params={"key": self.api_key},
-                json=payload,
-                timeout=60,
-            )
-            if not response.ok:
-                raise RuntimeError(f"Gemini embedding error ({response.status_code}): {response.text}")
 
-            data = response.json()
-            for item in data.get("embeddings", []):
-                all_embeddings.append(item["values"])
+            for attempt in range(self.max_retries + 1):
+                response = requests.post(
+                    url,
+                    params={"key": self.api_key},
+                    json=payload,
+                    timeout=60,
+                )
+                if response.status_code == 429 and attempt < self.max_retries:
+                    wait_seconds = self._get_retry_delay(response)
+                    time.sleep(wait_seconds)
+                    continue
+                if not response.ok:
+                    raise RuntimeError(
+                        f"Gemini embedding error ({response.status_code}): {response.text}"
+                    )
+
+                data = response.json()
+                for item in data.get("embeddings", []):
+                    all_embeddings.append(item["values"])
+                break
 
         return all_embeddings
 
