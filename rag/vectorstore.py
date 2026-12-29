@@ -1,101 +1,105 @@
-from __future__ import annotations
-
 from dataclasses import dataclass
 import uuid
 import chromadb
 
+from rag import config
 from rag.chunker import TextChunk
-from rag.config import settings
 
 
 @dataclass
 class SearchMatch:
-    """A retrieved chunk from the vector database."""
-
     text: str
-    metadata: dict[str, str | int]
+    metadata: dict
     distance: float
 
 
 class ChromaVectorStore:
-    """Persistent ChromaDB vector store for document chunks."""
+    """Stores document embeddings in a local ChromaDB database and searches them."""
 
-    def __init__(
-        self,
-        persist_dir: str | None = None,
-        collection_name: str | None = None,
-    ) -> None:
-        self.persist_dir = persist_dir or settings.chroma_persist_dir
-        self.collection_name = collection_name or settings.chroma_collection_name
+    def __init__(self, persist_dir=None, collection_name=None):
+        self.persist_dir = persist_dir or config.CHROMA_PERSIST_DIR
+        self.collection_name = collection_name or config.CHROMA_COLLECTION_NAME
+
         self.client = chromadb.PersistentClient(path=self.persist_dir)
         self.collection = self.client.get_or_create_collection(
             name=self.collection_name,
             metadata={"hnsw:space": "cosine"},
         )
 
-    def add_chunks(
-        self,
-        chunks: list[TextChunk],
-        embeddings: list[list[float]],
-        doc_id: str | None = None,
-    ) -> str:
-        """Store text chunks and their embeddings in ChromaDB."""
+    def add_chunks(self, chunks: list[TextChunk], embeddings: list[list[float]], doc_id=None) -> str:
         if len(chunks) != len(embeddings):
             raise ValueError("chunks and embeddings must have the same length")
         if not chunks:
-            raise ValueError("Cannot add empty chunk list")
+            raise ValueError("Cannot save an empty list of chunks")
 
         assigned_doc_id = doc_id or str(uuid.uuid4())
+        ids = []
+        texts = []
+        metadatas = []
+
+        for index, chunk in enumerate(chunks):
+            ids.append(f"{assigned_doc_id}_{index}")
+            texts.append(chunk.text)
+            meta = dict(chunk.metadata)
+            meta["doc_id"] = assigned_doc_id
+            metadatas.append(meta)
+
         self.collection.add(
-            ids=[f"{assigned_doc_id}_{idx}" for idx in range(len(chunks))],
-            documents=[chunk.text for chunk in chunks],
+            ids=ids,
+            documents=texts,
             embeddings=embeddings,
-            metadatas=[{**chunk.metadata, "doc_id": assigned_doc_id} for chunk in chunks],
+            metadatas=metadatas,
         )
         return assigned_doc_id
 
-    def similarity_search(
-        self,
-        query_embedding: list[float],
-        top_k: int = 5,
-    ) -> list[SearchMatch]:
-        """Return top-k most similar chunks for the given query embedding."""
-        count = self.collection.count()
-        if count == 0:
+    def similarity_search(self, query_embedding: list[float], top_k: int = 5) -> list[SearchMatch]:
+        total_chunks = self.collection.count()
+        if total_chunks == 0:
             return []
 
         results = self.collection.query(
             query_embeddings=[query_embedding],
-            n_results=min(top_k, count),
+            n_results=min(top_k, total_chunks),
             include=["documents", "metadatas", "distances"],
         )
+
         docs = results.get("documents", [[]])[0]
         metas = results.get("metadatas", [[]])[0]
         dists = results.get("distances", [[]])[0]
 
-        return [
-            SearchMatch(text=text, metadata=meta or {}, distance=float(dist))
-            for text, meta, dist in zip(docs, metas, dists)
-        ]
+        matches = []
+        for text, meta, dist in zip(docs, metas, dists):
+            matches.append(
+                SearchMatch(
+                    text=text,
+                    metadata=meta or {},
+                    distance=float(dist),
+                )
+            )
+        return matches
 
-    def list_documents(self) -> list[dict[str, str | int]]:
-        """Summarize indexed documents by source filename and chunk count."""
-        metadatas = self.collection.get(include=["metadatas"]).get("metadatas") or []
-        summary: dict[str, dict[str, str | int]] = {}
+    def list_documents(self) -> list[dict]:
+        data = self.collection.get(include=["metadatas"])
+        metadatas = data.get("metadatas") or []
+
+        summary = {}
         for meta in metadatas:
             if not meta:
                 continue
             source = str(meta.get("source", "unknown"))
-            entry = summary.setdefault(
-                source,
-                {"source": source, "file_type": str(meta.get("file_type", "unknown")), "chunks": 0},
-            )
-            entry["chunks"] = int(entry["chunks"]) + 1
-        return sorted(summary.values(), key=lambda item: str(item["source"]))
+            if source not in summary:
+                summary[source] = {
+                    "source": source,
+                    "file_type": str(meta.get("file_type", "unknown")),
+                    "chunks": 0,
+                }
+            summary[source]["chunks"] += 1
+
+        return sorted(summary.values(), key=lambda item: item["source"])
 
     def delete_document(self, source: str) -> int:
-        """Delete all chunks belonging to a given source filename."""
-        ids = self.collection.get(where={"source": source}, include=[]).get("ids") or []
+        existing = self.collection.get(where={"source": source}, include=[])
+        ids = existing.get("ids") or []
         if not ids:
             return 0
         self.collection.delete(ids=ids)

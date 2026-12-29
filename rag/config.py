@@ -1,37 +1,26 @@
-from __future__ import annotations
-
 import os
-from dataclasses import dataclass
 from pathlib import Path
 from dotenv import load_dotenv
-from openai import OpenAI
 
+# Load variables from the .env file into the environment
 load_dotenv()
 
+BASE_DIR = Path(__file__).resolve().parent.parent
 
-@dataclass(frozen=True)
-class Settings:
-    """Application settings loaded from environment variables."""
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY", "")
+GEMINI_EMBEDDING_MODEL = os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
+GEMINI_CHAT_MODEL = os.getenv("GEMINI_CHAT_MODEL", "gemini-3.5-flash-lite")
 
-    openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
-    openai_embedding_model: str = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
-    openai_chat_model: str = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini")
-    chroma_persist_dir: str = os.getenv(
-        "CHROMA_PERSIST_DIR",
-        str(Path(__file__).resolve().parent.parent / "chroma_db"),
-    )
-    chroma_collection_name: str = os.getenv("CHROMA_COLLECTION_NAME", "rag_documents")
-    chunk_size: int = int(os.getenv("CHUNK_SIZE", "1000"))
-    chunk_overlap: int = int(os.getenv("CHUNK_OVERLAP", "200"))
-    top_k: int = int(os.getenv("TOP_K", "5"))
+CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", str(BASE_DIR / "chroma_db"))
+CHROMA_COLLECTION_NAME = os.getenv("CHROMA_COLLECTION_NAME", "rag_documents")
+
+CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "1000"))
+CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "200"))
+TOP_K = int(os.getenv("TOP_K", "5"))
 
 
-settings = Settings()
-
-
-def create_openai_client(api_key: str | None = None) -> OpenAI:
-    """Return an authenticated OpenAI client or raise a clear configuration error."""
-    key = api_key or settings.openai_api_key
+def get_gemini_api_key(api_key=None) -> str:
+    key = api_key or GEMINI_API_KEY
     if not key:
-        raise ValueError("OPENAI_API_KEY is not set. Add it to your .env file or environment.")
-    return OpenAI(api_key=key)
+        raise ValueError("GEMINI_API_KEY is missing. Please add it to your .env file.")
+    return key

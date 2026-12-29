@@ -1,33 +1,49 @@
-from __future__ import annotations
+import requests
+from rag import config
 
-from rag.config import create_openai_client, settings
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 
-class OpenAIEmbedder:
-    """Wrapper around OpenAI embeddings API with batching support."""
+class GeminiEmbedder:
+    """Converts text chunks and user queries into vector embeddings using Google Gemini."""
 
-    def __init__(
-        self,
-        api_key: str | None = None,
-        model: str | None = None,
-        batch_size: int = 64,
-    ) -> None:
-        self.client = create_openai_client(api_key)
-        self.model = model or settings.openai_embedding_model
+    def __init__(self, api_key=None, model=None, batch_size=50):
+        self.api_key = config.get_gemini_api_key(api_key)
+        self.model = model or config.GEMINI_EMBEDDING_MODEL
         self.batch_size = batch_size
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
-        """Generate embeddings for a list of strings."""
         if not texts:
             return []
 
-        embeddings: list[list[float]] = []
-        for start in range(0, len(texts), self.batch_size):
-            batch = texts[start : start + self.batch_size]
-            response = self.client.embeddings.create(model=self.model, input=batch)
-            embeddings.extend(item.embedding for item in response.data)
-        return embeddings
+        all_embeddings = []
+        url = f"{GEMINI_API_BASE}/models/{self.model}:batchEmbedContents"
+
+        for i in range(0, len(texts), self.batch_size):
+            batch = texts[i : i + self.batch_size]
+            payload = {
+                "requests": [
+                    {
+                        "model": f"models/{self.model}",
+                        "content": {"parts": [{"text": text}]},
+                    }
+                    for text in batch
+                ]
+            }
+            response = requests.post(
+                url,
+                params={"key": self.api_key},
+                json=payload,
+                timeout=60,
+            )
+            if not response.ok:
+                raise RuntimeError(f"Gemini embedding error ({response.status_code}): {response.text}")
+
+            data = response.json()
+            for item in data.get("embeddings", []):
+                all_embeddings.append(item["values"])
+
+        return all_embeddings
 
     def embed_query(self, query: str) -> list[float]:
-        """Generate an embedding for a single search query."""
         return self.embed_texts([query])[0]

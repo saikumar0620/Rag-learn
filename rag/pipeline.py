@@ -1,51 +1,60 @@
-from __future__ import annotations
-
 from dataclasses import dataclass
-from typing import Protocol
+import requests
 
+from rag import config
 from rag.chunker import chunk_documents
-from rag.config import create_openai_client, settings
-from rag.embedder import OpenAIEmbedder
+from rag.embedder import GeminiEmbedder
 from rag.loader import load_document
 from rag.vectorstore import ChromaVectorStore, SearchMatch
 
-
-class EmbedderProtocol(Protocol):
-    def embed_texts(self, texts: list[str]) -> list[list[float]]: ...
-    def embed_query(self, query: str) -> list[float]: ...
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 
-class LLMClientProtocol(Protocol):
-    def generate_answer(self, question: str, matches: list[SearchMatch]) -> str: ...
+class GeminiLLMClient:
+    """Sends the user's question and retrieved chunks to Google Gemini to write an answer."""
 
-
-class OpenAILLMClient:
-    """Generates grounded answers using OpenAI chat completions."""
-
-    SYSTEM_PROMPT = (
-        "You are a helpful assistant answering questions strictly using the provided context. "
-        "If the context does not contain enough information to answer, say so clearly. "
-        "Cite source numbers like [1], [2] when referencing facts."
-    )
-
-    def __init__(self, api_key: str | None = None, model: str | None = None) -> None:
-        self.client = create_openai_client(api_key)
-        self.model = model or settings.openai_chat_model
+    def __init__(self, api_key=None, model=None):
+        self.api_key = config.get_gemini_api_key(api_key)
+        self.model = model or config.GEMINI_CHAT_MODEL
 
     def generate_answer(self, question: str, matches: list[SearchMatch]) -> str:
-        context_text = "\n\n---\n\n".join(
-            f"[{idx}] (Source: {m.metadata.get('source', 'unknown')}, Page: {m.metadata.get('page', '?')})\n{m.text}"
-            for idx, m in enumerate(matches, start=1)
+        context_blocks = []
+        for i, match in enumerate(matches, start=1):
+            source = match.metadata.get("source", "unknown")
+            page = match.metadata.get("page", "?")
+            context_blocks.append(f"[{i}] (Source: {source}, Page: {page})\n{match.text}")
+
+        context_text = "\n\n---\n\n".join(context_blocks)
+
+        system_prompt = (
+            "You are a helpful assistant answering questions strictly using the provided context. "
+            "If the context does not contain enough information to answer, say so clearly. "
+            "Cite source numbers like [1], [2] when referencing facts."
         )
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": self.SYSTEM_PROMPT},
-                {"role": "user", "content": f"Context:\n{context_text}\n\nQuestion: {question}"},
-            ],
-            temperature=0.2,
+        user_prompt = f"Context:\n{context_text}\n\nQuestion: {question}"
+
+        url = f"{GEMINI_API_BASE}/models/{self.model}:generateContent"
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {"temperature": 0.2},
+        }
+
+        response = requests.post(
+            url,
+            params={"key": self.api_key},
+            json=payload,
+            timeout=60,
         )
-        return response.choices[0].message.content or ""
+        if not response.ok:
+            raise RuntimeError(f"Gemini generation error ({response.status_code}): {response.text}")
+
+        data = response.json()
+        candidates = data.get("candidates", [])
+        if not candidates:
+            return ""
+        parts = candidates[0].get("content", {}).get("parts", [])
+        return "".join(part.get("text", "") for part in parts)
 
 
 @dataclass
@@ -62,65 +71,72 @@ class QueryResult:
 
 
 class RAGPipeline:
-    """End-to-end RAG pipeline: Indexing and Retrieval + Generation."""
+    """Connects all steps of the RAG flow: Indexing and Retrieval + Generation."""
 
     def __init__(
         self,
-        vector_store: ChromaVectorStore | None = None,
-        embedder: EmbedderProtocol | None = None,
-        llm_client: LLMClientProtocol | None = None,
-        chunk_size: int | None = None,
-        chunk_overlap: int | None = None,
-    ) -> None:
+        vector_store=None,
+        embedder=None,
+        llm_client=None,
+        chunk_size=None,
+        chunk_overlap=None,
+    ):
         self.vector_store = vector_store or ChromaVectorStore()
-        self._embedder = embedder
-        self._llm_client = llm_client
-        self.chunk_size = chunk_size or settings.chunk_size
-        self.chunk_overlap = chunk_overlap if chunk_overlap is not None else settings.chunk_overlap
+        self.embedder = embedder
+        self.llm_client = llm_client
+        self.chunk_size = chunk_size or config.CHUNK_SIZE
+        self.chunk_overlap = chunk_overlap if chunk_overlap is not None else config.CHUNK_OVERLAP
 
-    @property
-    def embedder(self) -> EmbedderProtocol:
-        if self._embedder is None:
-            self._embedder = OpenAIEmbedder()
-        return self._embedder
+    def _get_embedder(self):
+        if self.embedder is None:
+            self.embedder = GeminiEmbedder()
+        return self.embedder
 
-    @property
-    def llm_client(self) -> LLMClientProtocol:
-        if self._llm_client is None:
-            self._llm_client = OpenAILLMClient()
-        return self._llm_client
+    def _get_llm_client(self):
+        if self.llm_client is None:
+            self.llm_client = GeminiLLMClient()
+        return self.llm_client
 
     def index_document(self, raw_bytes: bytes, filename: str) -> IndexResult:
-        """Load, split, embed, and store a document in ChromaDB."""
+        # Step 1: Load text from the uploaded file
         loaded_docs = load_document(raw_bytes, filename)
         if not loaded_docs:
-            raise ValueError(f"No extractable text found in '{filename}'.")
+            raise ValueError(f"No readable text found in '{filename}'.")
 
+        # Step 2: Split the text into smaller overlapping chunks
         chunks = chunk_documents(
             loaded_docs,
             chunk_size=self.chunk_size,
             chunk_overlap=self.chunk_overlap,
         )
         if not chunks:
-            raise ValueError(f"No text chunks generated from '{filename}'.")
+            raise ValueError(f"No text chunks were created from '{filename}'.")
 
-        embeddings = self.embedder.embed_texts([c.text for c in chunks])
+        # Step 3: Turn each chunk into an embedding vector
+        chunk_texts = [chunk.text for chunk in chunks]
+        embeddings = self._get_embedder().embed_texts(chunk_texts)
+
+        # Step 4: Save chunks and embeddings into ChromaDB
         doc_id = self.vector_store.add_chunks(chunks, embeddings)
         return IndexResult(doc_id=doc_id, filename=filename, chunks_indexed=len(chunks))
 
-    def query(self, question: str, top_k: int | None = None) -> QueryResult:
-        """Embed query, retrieve top-k chunks, and generate an answer via LLM."""
+    def query(self, question: str, top_k=None) -> QueryResult:
         cleaned_question = question.strip()
         if not cleaned_question:
             raise ValueError("Question cannot be empty.")
 
-        query_embedding = self.embedder.embed_query(cleaned_question)
-        matches = self.vector_store.similarity_search(query_embedding, top_k=top_k or settings.top_k)
+        # Step 1: Embed the user's question
+        query_embedding = self._get_embedder().embed_query(cleaned_question)
+
+        # Step 2: Find the top-k most similar chunks in ChromaDB
+        k = top_k or config.TOP_K
+        matches = self.vector_store.similarity_search(query_embedding, top_k=k)
         if not matches:
             return QueryResult(
                 answer="No documents are indexed yet. Please upload a document first.",
                 matches=[],
             )
 
-        answer = self.llm_client.generate_answer(cleaned_question, matches)
+        # Step 3: Ask the LLM to answer using those retrieved chunks
+        answer = self._get_llm_client().generate_answer(cleaned_question, matches)
         return QueryResult(answer=answer, matches=matches)

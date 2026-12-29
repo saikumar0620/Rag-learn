@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import os
 from urllib.parse import quote
 import requests
@@ -15,33 +13,34 @@ st.caption("Upload PDF, TXT, Markdown, or CSV files -> Chunk & Embed -> ChromaDB
 http = requests.Session()
 
 
-def _error_detail(resp: requests.Response) -> str:
+def get_error_message(response):
     try:
-        return str(resp.json().get("detail", resp.text))
+        return str(response.json().get("detail", response.text))
     except ValueError:
-        return resp.text
+        return response.text
 
 
-def fetch_documents() -> list[dict]:
+def fetch_documents():
     try:
-        resp = http.get(f"{BACKEND_URL}/documents", timeout=5)
-        resp.raise_for_status()
-        return resp.json().get("documents", [])
+        response = http.get(f"{BACKEND_URL}/documents", timeout=5)
+        response.raise_for_status()
+        return response.json().get("documents", [])
     except requests.RequestException:
         return []
 
 
-def render_matches(matches: list[dict]) -> None:
+def show_matches(matches):
     if not matches:
         return
     with st.expander(f"Retrieved Context ({len(matches)} matches)"):
-        for idx, match in enumerate(matches, start=1):
+        for index, match in enumerate(matches, start=1):
             st.markdown(
-                f"**[{idx}] {match['source']}** (page {match['page']}, distance `{match['distance']}`)"
+                f"**[{index}] {match['source']}** (page {match['page']}, distance `{match['distance']}`)"
             )
             st.text(match["text"])
 
 
+# Left sidebar: upload and manage documents
 with st.sidebar:
     st.header("📤 Upload Documents")
     uploaded_files = st.file_uploader(
@@ -54,16 +53,16 @@ with st.sidebar:
         for uploaded_file in uploaded_files:
             with st.spinner(f"Indexing {uploaded_file.name}..."):
                 try:
-                    resp = http.post(
+                    response = http.post(
                         f"{BACKEND_URL}/upload",
                         files={"file": (uploaded_file.name, uploaded_file.getvalue())},
                         timeout=120,
                     )
-                    if resp.ok:
-                        data = resp.json()
+                    if response.ok:
+                        data = response.json()
                         st.success(f"Indexed **{data['filename']}** ({data['chunks_indexed']} chunks)")
                     else:
-                        st.error(f"Failed to index {uploaded_file.name}: {_error_detail(resp)}")
+                        st.error(f"Failed to index {uploaded_file.name}: {get_error_message(response)}")
                 except requests.RequestException as exc:
                     st.error(f"Request failed for {uploaded_file.name}: {exc}")
 
@@ -85,20 +84,22 @@ with st.sidebar:
                     if del_resp.ok:
                         st.rerun()
                     else:
-                        st.error(_error_detail(del_resp))
+                        st.error(get_error_message(del_resp))
                 except requests.RequestException as exc:
                     st.error(f"Delete failed: {exc}")
 
 
+# Main chat area
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
-        render_matches(msg.get("matches", []))
+        show_matches(msg.get("matches", []))
 
-if prompt := st.chat_input("Ask a question about your uploaded documents..."):
+prompt = st.chat_input("Ask a question about your uploaded documents...")
+if prompt:
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
@@ -106,25 +107,25 @@ if prompt := st.chat_input("Ask a question about your uploaded documents..."):
     with st.chat_message("assistant"):
         with st.spinner("Searching ChromaDB and generating answer..."):
             try:
-                resp = http.post(
+                response = http.post(
                     f"{BACKEND_URL}/query",
                     json={"question": prompt, "top_k": TOP_K},
                     timeout=60,
                 )
-                if resp.ok:
-                    data = resp.json()
+                if response.ok:
+                    data = response.json()
                     answer = data["answer"]
                     matches = data.get("matches", [])
                     st.markdown(answer)
-                    render_matches(matches)
+                    show_matches(matches)
                     st.session_state.messages.append(
                         {"role": "assistant", "content": answer, "matches": matches}
                     )
                 else:
-                    err = f"Error: {_error_detail(resp)}"
-                    st.error(err)
-                    st.session_state.messages.append({"role": "assistant", "content": err})
+                    error_text = f"Error: {get_error_message(response)}"
+                    st.error(error_text)
+                    st.session_state.messages.append({"role": "assistant", "content": error_text})
             except requests.RequestException as exc:
-                err = f"Request error: {exc}"
-                st.error(err)
-                st.session_state.messages.append({"role": "assistant", "content": err})
+                error_text = f"Request error: {exc}"
+                st.error(error_text)
+                st.session_state.messages.append({"role": "assistant", "content": error_text})
