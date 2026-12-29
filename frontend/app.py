@@ -1,16 +1,40 @@
 import os
+from pathlib import Path
+import sys
 from urllib.parse import quote
 import requests
 import streamlit as st
 
-BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
-TOP_K = int(os.getenv("TOP_K", "5"))
+# Make sure the project root is on sys.path so `from rag...` works on Streamlit Cloud
+ROOT_DIR = str(Path(__file__).resolve().parent.parent)
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+# On Streamlit Cloud, secrets are stored in st.secrets instead of a .env file
+try:
+    if "GEMINI_API_KEY" in st.secrets and not os.getenv("GEMINI_API_KEY"):
+        os.environ["GEMINI_API_KEY"] = str(st.secrets["GEMINI_API_KEY"])
+except Exception:
+    pass
+
+from rag import config  # noqa: E402
+from rag.pipeline import RAGPipeline  # noqa: E402
+
+# If BACKEND_URL is set (e.g. http://127.0.0.1:8000), Streamlit calls FastAPI.
+# Otherwise (like on Streamlit Cloud), it runs RAGPipeline directly.
+BACKEND_URL = os.getenv("BACKEND_URL", "").strip().rstrip("/")
+TOP_K = config.TOP_K
 
 st.set_page_config(page_title="RAG Document Assistant", page_icon="📚", layout="wide")
 st.title("📚 RAG Document Assistant")
 st.caption("Upload PDF, TXT, Markdown, or CSV files -> Chunk & Embed -> ChromaDB -> Ask Questions")
 
 http = requests.Session()
+
+
+@st.cache_resource
+def get_local_pipeline():
+    return RAGPipeline()
 
 
 def get_error_message(response):
@@ -21,12 +45,67 @@ def get_error_message(response):
 
 
 def fetch_documents():
+    if not BACKEND_URL:
+        return get_local_pipeline().vector_store.list_documents()
     try:
         response = http.get(f"{BACKEND_URL}/documents", timeout=5)
         response.raise_for_status()
         return response.json().get("documents", [])
     except requests.RequestException:
         return []
+
+
+def index_uploaded_file(filename: str, raw_bytes: bytes):
+    if not BACKEND_URL:
+        result = get_local_pipeline().index_document(raw_bytes=raw_bytes, filename=filename)
+        return {"filename": result.filename, "chunks_indexed": result.chunks_indexed}
+
+    response = http.post(
+        f"{BACKEND_URL}/upload",
+        files={"file": (filename, raw_bytes)},
+        timeout=120,
+    )
+    if not response.ok:
+        raise RuntimeError(get_error_message(response))
+    return response.json()
+
+
+def delete_indexed_document(source: str):
+    if not BACKEND_URL:
+        get_local_pipeline().vector_store.delete_document(source)
+        return
+
+    response = http.delete(
+        f"{BACKEND_URL}/documents/{quote(source, safe='')}",
+        timeout=10,
+    )
+    if not response.ok:
+        raise RuntimeError(get_error_message(response))
+
+
+def ask_question(question: str):
+    if not BACKEND_URL:
+        result = get_local_pipeline().query(question=question, top_k=TOP_K)
+        matches = [
+            {
+                "text": m.text,
+                "source": str(m.metadata.get("source", "unknown")),
+                "page": m.metadata.get("page", "?"),
+                "distance": round(m.distance, 4),
+            }
+            for m in result.matches
+        ]
+        return result.answer, matches
+
+    response = http.post(
+        f"{BACKEND_URL}/query",
+        json={"question": question, "top_k": TOP_K},
+        timeout=60,
+    )
+    if not response.ok:
+        raise RuntimeError(get_error_message(response))
+    data = response.json()
+    return data["answer"], data.get("matches", [])
 
 
 def show_matches(matches):
@@ -53,18 +132,10 @@ with st.sidebar:
         for uploaded_file in uploaded_files:
             with st.spinner(f"Indexing {uploaded_file.name}..."):
                 try:
-                    response = http.post(
-                        f"{BACKEND_URL}/upload",
-                        files={"file": (uploaded_file.name, uploaded_file.getvalue())},
-                        timeout=120,
-                    )
-                    if response.ok:
-                        data = response.json()
-                        st.success(f"Indexed **{data['filename']}** ({data['chunks_indexed']} chunks)")
-                    else:
-                        st.error(f"Failed to index {uploaded_file.name}: {get_error_message(response)}")
-                except requests.RequestException as exc:
-                    st.error(f"Request failed for {uploaded_file.name}: {exc}")
+                    data = index_uploaded_file(uploaded_file.name, uploaded_file.getvalue())
+                    st.success(f"Indexed **{data['filename']}** ({data['chunks_indexed']} chunks)")
+                except Exception as exc:
+                    st.error(f"Failed to index {uploaded_file.name}: {exc}")
 
     st.divider()
     st.header("🗂️ Indexed Documents")
@@ -77,15 +148,9 @@ with st.sidebar:
             col1.markdown(f"**{doc['source']}**  \n`{doc['file_type']}` • {doc['chunks']} chunks")
             if col2.button("🗑️", key=f"del_{doc['source']}", help=f"Delete {doc['source']}"):
                 try:
-                    del_resp = http.delete(
-                        f"{BACKEND_URL}/documents/{quote(str(doc['source']), safe='')}",
-                        timeout=10,
-                    )
-                    if del_resp.ok:
-                        st.rerun()
-                    else:
-                        st.error(get_error_message(del_resp))
-                except requests.RequestException as exc:
+                    delete_indexed_document(str(doc["source"]))
+                    st.rerun()
+                except Exception as exc:
                     st.error(f"Delete failed: {exc}")
 
 
@@ -107,25 +172,13 @@ if prompt:
     with st.chat_message("assistant"):
         with st.spinner("Searching ChromaDB and generating answer..."):
             try:
-                response = http.post(
-                    f"{BACKEND_URL}/query",
-                    json={"question": prompt, "top_k": TOP_K},
-                    timeout=60,
+                answer, matches = ask_question(prompt)
+                st.markdown(answer)
+                show_matches(matches)
+                st.session_state.messages.append(
+                    {"role": "assistant", "content": answer, "matches": matches}
                 )
-                if response.ok:
-                    data = response.json()
-                    answer = data["answer"]
-                    matches = data.get("matches", [])
-                    st.markdown(answer)
-                    show_matches(matches)
-                    st.session_state.messages.append(
-                        {"role": "assistant", "content": answer, "matches": matches}
-                    )
-                else:
-                    error_text = f"Error: {get_error_message(response)}"
-                    st.error(error_text)
-                    st.session_state.messages.append({"role": "assistant", "content": error_text})
-            except requests.RequestException as exc:
-                error_text = f"Request error: {exc}"
+            except Exception as exc:
+                error_text = f"Error: {exc}"
                 st.error(error_text)
                 st.session_state.messages.append({"role": "assistant", "content": error_text})
