@@ -25,12 +25,20 @@ End-to-end Retrieval-Augmented Generation (RAG) system matching the two-stage ar
    # Edit .env and set GEMINI_API_KEY=...
    ```
 
-2. Run the FastAPI backend:
-   ```bash
-   .venv/bin/uvicorn backend.main:app --reload --port 8000
-   ```
-
-3. In another terminal, run the Streamlit frontend:
-   ```bash
-   .venv/bin/streamlit run frontend/app.py
-   ```
+2. Run the app (short commands via `Makefile`):
+   - Streamlit only (standalone mode):
+     ```bash
+     make ui
+     ```
+   - Both FastAPI backend + Streamlit frontend in one terminal:
+     ```bash
+     make run
+     ```
+   - FastAPI backend only:
+     ```bash
+     make api
+     ```
+   - Run tests:
+     ```bash
+     make test
+     ```
